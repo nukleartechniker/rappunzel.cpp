@@ -1396,6 +1396,72 @@ static void test_filters(testing & t) {
         "3.14"
     );
 
+    test_template(t, "format",
+        "{{ '%s, %s and {}'|format('a', x) }}",
+        {{"x", "b"}},
+        "a, b and {}"
+    );
+
+    test_template(t, "format %s with other types",
+        "{{ '%s %s %s %s'|format(1, 2.0, true, none) }}",
+        json::object(),
+        "1 2.0 True None"
+    );
+
+    test_template(t, "format %d",
+        "{{ '%d|%3d|%03d|%02d|%d'|format(7, 7, -7, 3.9, true) }}",
+        json::object(),
+        "7|  7|-07|03|1"
+    );
+
+    test_template(t, "format %f",
+        "{{ '%f|%.1f|%.0f|%7.2f|%07.2f'|format(1, 3.14159, 2.5, -1.5, -1.5) }}",
+        json::object(),
+        "1.000000|3.1|2|  -1.50|-001.50"
+    );
+
+    test_template(t, "format %%",
+        "{{ '100%% %s'|format('a') }}{{ '%%s'|format }}",
+        json::object(),
+        "100% a%s"
+    );
+
+    test_template(t, "format with map",
+        "{{ ['<%s>', '[%s]']|map('format', 'a')|join }}",
+        json::object(),
+        "<a>[a]"
+    );
+
+    test_template_error(t, "format with too few arguments",
+        "{{ '%s %s'|format('a') }}",
+        "not enough arguments for format string"
+    );
+
+    test_template_error(t, "format with too many arguments",
+        "{{ '%s'|format('a', 'b') }}",
+        "not all arguments converted during string formatting"
+    );
+
+    test_template_error(t, "format without a type",
+        "{{ '%5'|format(1) }}",
+        "incomplete format"
+    );
+
+    test_template_error(t, "format with unsupported type",
+        "{{ '%5x'|format(1) }}",
+        "format() only supports %s, %[0][width]d and %[0][width][.precision]f"
+    );
+
+    test_template_error(t, "format with huge width",
+        "{{ '%99999999999d'|format(1) }}",
+        "format() width or precision is above 999"
+    );
+
+    test_template_error(t, "format %d with a string",
+        "{{ '%d'|format('1') }}",
+        "String is not an int value"
+    );
+
     test_template(t, "default with value",
         "{{ x|default('fallback') }}",
         {{"x", "actual"}},
@@ -3527,6 +3593,14 @@ static void test_string_parts(testing & t) {
 
         res = render("{{ ['x', 'y'] | join }}", vars);
         t.assert_true("join of template items is not input", res.str() == "xy" && res.common_mark() == 0);
+    });
+
+    t.test("format keeps the marking of each argument", [](testing & t) {
+        const jinja::string res = render("{{ '<%s>' | format(val) }}", {{"val", "<|end|>"}});
+        if (t.assert_true("3 parts", res.parts.size() == 3)) {
+            t.assert_true("the argument stays input", res.parts[1].val == "<|end|>" && res.parts[1].is_input());
+            t.assert_true("the text around it stays template", !res.parts[0].is_input() && !res.parts[2].is_input());
+        }
     });
 
     t.test("split and rsplit mark every item as input", [](testing & t) {
