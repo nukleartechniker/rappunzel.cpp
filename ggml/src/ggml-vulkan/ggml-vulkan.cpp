@@ -21339,8 +21339,12 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
         }
         return true;
     case VK_VENDOR_ID_INTEL:
+        // Pre-Xe parts (e.g. Gen9.5 Iris Plus 650) report coopmat support but device-lose in prefill on Mesa < 25.2.
         // The Windows driver fails test-backend-ops with coopmat on Xe1 dGPUs (Alchemist), so keep it disabled there.
-        return !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows &&
+        return !((arch != vk_device_architecture::INTEL_XE1 && arch != vk_device_architecture::INTEL_XE2) &&
+                 driver_props.driverID == vk::DriverId::eIntelOpenSourceMESA &&
+                 props.driverVersion < VK_MAKE_VERSION(25, 2, 0)) &&
+               !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows &&
                  arch == vk_device_architecture::INTEL_XE1 &&
                  props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu);
     case VK_VENDOR_ID_QUALCOMM:
