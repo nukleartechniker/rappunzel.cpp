@@ -71,6 +71,7 @@
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
+#include "ggml-sycl/moe-mv-esimd.hpp"
 #include "ggml-sycl/norm.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/quantize.hpp"
@@ -5995,6 +5996,39 @@ static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
                        ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
 }
 
+static bool ggml_sycl_is_reordered(const ggml_tensor * t) {
+    return t->extra && ((const ggml_tensor_extra_gpu *) t->extra)->optimized_feature.reorder;
+}
+
+static ggml_sycl_moe_mv ggml_sycl_moe_mv_args(const ggml_tensor * w, const ggml_tensor * w_up, const ggml_tensor * act,
+                                              const ggml_tensor * ids, const ggml_tensor * dst) {
+    ggml_sycl_moe_mv mv = {};
+    mv.type          = w->type;
+    mv.reordered     = ggml_sycl_is_reordered(w);
+    mv.w             = w->data;
+    mv.w_up          = w_up ? w_up->data : nullptr;
+    mv.y             = (const float *) act->data;
+    mv.ids           = (const int32_t *) ids->data;
+    mv.dst           = (float *) dst->data;
+    mv.ncols         = (int) w->ne[0];
+    mv.nrows         = (int) w->ne[1];
+    mv.n_used        = (int) ids->ne[0];
+    mv.n_y           = (int) act->ne[1];
+    mv.expert_stride = w->nb[2];
+    mv.dst_stride    = dst->nb[1];
+    return mv;
+}
+
+// true if ggml_sycl_mul_mat_id takes the one-token ESIMD kernel for a type that has no MMVQ kernel (q1_0 and the floats)
+static bool ggml_sycl_mul_mat_id_should_use_moe_mv(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    return src1->ne[2] == 1 && g_ggml_sycl_enable_esimd &&
+           ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, dst) && !ggml_sycl_mul_mat_id_should_use_mmvq(dst) &&
+           ggml_sycl_moe_mv_esimd_supported(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst));
+}
+
 // Fused MoE decode / speculative verify (ne12 <= MMVQ_MAX_BATCH_SIZE) fast path. Returns false to fall back to
 // the device-scheduled grouped GEMM (when eligible) or the per-expert loop below.
 static bool ggml_sycl_mul_mat_id_mmvq_fused(
@@ -6021,7 +6055,11 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    // reads the f32 activation itself, so the q8_1 quantize below is skipped (single-token only)
+    // both read the f32 activation, so the q8_1 quantize below is skipped (single-token only)
+    if (n_tokens == 1 && g_ggml_sycl_enable_esimd &&
+        ggml_sycl_moe_mv_esimd(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst), stream)) {
+        return true;
+    }
     if (n_tokens == 1 && use_reorder && g_ggml_sycl_enable_esimd && src0->type == GGML_TYPE_Q3_K &&
         ggml_sycl_mul_mat_vec_q_id_reorder_esimd(src0->type, src0->data, (const float *) src1->data,
             (const int32_t *) ids->data, (float *) dst->data, (int) ne10, nrows, n_experts_used,
@@ -6066,6 +6104,74 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
         /*dst_token_stride=*/ dst->nb[2],
         src1_row_stride, src1_token_stride,
         /*ids_token_stride=*/ ids->nb[1], stream);
+}
+
+// {mul_mat_id(gate), mul_mat_id(up), GLU} of one token in one launch, the gate and up results are not written.
+// Returns false if it declined, in which case the caller runs the three nodes normally.
+static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_enable_esimd || node_idx + 2 >= cgraph->n_nodes ||
+        !ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { node_idx + 2 })) {
+        return false;
+    }
+
+    ggml_tensor *       glu  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == cgraph->nodes[node_idx] && up == cgraph->nodes[node_idx + 1]) ||
+          (up == cgraph->nodes[node_idx] && gate == cgraph->nodes[node_idx + 1]))) {
+        return false;
+    }
+
+    const ggml_tensor * wg  = gate->src[0];
+    const ggml_tensor * wu  = up->src[0];
+    const ggml_tensor * act = gate->src[1];
+    const ggml_tensor * ids = gate->src[2];
+    if (act != up->src[1] || ids != up->src[2] || act->ne[2] != 1) {
+        return false;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    for (int i = 3; i < GGML_MAX_SRC; ++i) {
+        if (gate->src[i] || up->src[i]) {
+            return false;
+        }
+    }
+    if (wg->type != wu->type || !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu) ||
+        ggml_backend_buffer_is_sycl_split(wg->buffer) || ggml_backend_buffer_is_sycl_split(wu->buffer)) {
+        return false;
+    }
+    if (!ggml_sycl_mul_mat_id_mmvq_eligible(wg, act, ids, gate) || !ggml_sycl_mul_mat_id_mmvq_eligible(wu, act, ids, up) ||
+        !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
+    // the kernels read the activation and the ids while they write the output
+    const char * out_begin = (const char *) glu->data;
+    const char * out_end   = out_begin + ggml_nbytes(glu);
+    for (const ggml_tensor * t : { act, ids }) {
+        const char * begin = (const char *) t->data;
+        if (begin < out_end && out_begin < begin + ggml_nbytes(t)) {
+            return false;
+        }
+    }
+
+    // the same layouts as without the fusion
+    opt_for_reorder_id(&ctx, wg);
+    opt_for_reorder_id(&ctx, wu);
+    if (ggml_sycl_is_reordered(wg) != ggml_sycl_is_reordered(wu)) {
+        return false;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/3, " : fused with gate + GLU (ESIMD)");
+    return ggml_sycl_moe_mv_esimd(ggml_sycl_moe_mv_args(wg, wu, act, ids, glu), ctx.stream());
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(node_idx);
+    return false;
+#endif
 }
 
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
@@ -6154,6 +6260,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
+    if (ggml_sycl_mul_mat_id_should_use_moe_mv(dst) &&
+        ggml_sycl_moe_mv_esimd(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst), stream)) {
+        return;
+    }
 
     // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
     if (src0->type == GGML_TYPE_MXFP4) {
@@ -7353,6 +7463,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {
+            i += 2;
+            continue;
+        }
+
         bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
         if (!ok) {
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -7469,7 +7584,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
         return true;
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
+    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || ggml_sycl_mul_mat_id_should_use_moe_mv(dst)) {
         return false;
     }
     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
