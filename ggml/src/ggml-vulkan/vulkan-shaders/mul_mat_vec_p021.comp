@@ -77,7 +77,7 @@ void main() {
                 // y is not transposed but permuted
                 const uint iy = (channel + c)*nrows_y + row_y;
 
-                vec4 bv4 = data_b_v4[iy / 4];
+                vec4 bv4 = B_TO_VEC4(data_b_v4[iy / 4]);
                 temp[c] += dot(av4, bv4);
             }
 
@@ -99,7 +99,7 @@ void main() {
                 // y is not transposed but permuted
                 const uint iy = (channel + c)*nrows_y + row_y;
 
-                temp[c] = fma(xi, FLOAT_TYPE(data_b[iy]), temp[c]);
+                temp[c] = fma(xi, B_TO_FLOAT(data_b[iy]), temp[c]);
             }
         }
     }
@@ -145,12 +145,12 @@ void main() {
             // dst is not transposed and not permuted
             const uint idst = (channel + c)*nrows_dst + row_dst;
             if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                temp[c] += FLOAT_TYPE(data_fuse0[idst]);
+                temp[c] += FUSE_READ(data_fuse0[idst]);
             }
             if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                temp[c] += FLOAT_TYPE(data_fuse1[idst]);
+                temp[c] += FUSE_READ(data_fuse1[idst]);
             }
-            data_d[idst] = temp[c];
+            data_d[idst] = FLOAT_TO_D(temp[c]);
         }
     }
 }
